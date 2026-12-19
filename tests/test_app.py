@@ -399,7 +399,7 @@ def test_404_body_preview_in_error():
     assert "TOKEN" not in message
 
 
-def test_v3_exact_flow_after_v2_v1_fail(monkeypatch):
+def test_cross_matrix_v1_form_after_gop_variants_fail(monkeypatch):
     monkeypatch.setattr(api, "fetch_datadome_cookie", lambda s: None)
     session = FakeSession({
         "guest/token:grant": FakeResponse(
@@ -410,33 +410,135 @@ def test_v3_exact_flow_after_v2_v1_fail(monkeypatch):
             200, json_data={"open_id": "OID3", "access_token": "AT3"}),
         "MajorRegister": FakeResponse(200, b"\x00" * 64 + api.enc_msg({3: 777})),
         "MajorLogin": [
-            FakeResponse(503, b"lb down"),
-            FakeResponse(503, b"lb down"),
-            FakeResponse(404, b"not here"),
-            FakeResponse(200, majorlogin_response()),
+            FakeResponse(503, b"lb down"),          # V2(gop)
+            FakeResponse(503, b"lb down"),          # V2 503 retry
+            FakeResponse(404, b"not here"),         # V1(gop)
+            FakeResponse(200, majorlogin_response()),  # V1(form)
         ],
     })
     login = api.login_existing(session, "8543292972", "secret", "BD")
-    assert login["variant"] == "V3"
+    assert login["variant"] == "V1"
     assert login["grant"] == "form"
     urls = [call["url"] for call in session.calls]
     assert urls[0].endswith("/api/v2/oauth/guest/token:grant")
-    assert urls[1].endswith("/MajorLogin")   # V2
+    assert urls[1].endswith("/MajorLogin")   # V2(gop)
     assert urls[2].endswith("/MajorLogin")   # V2 503 retry
-    assert urls[3].endswith("/MajorLogin")   # V1
+    assert urls[3].endswith("/MajorLogin")   # V1(gop)
     assert urls[4] == "https://ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant"
     assert urls[5].endswith("/MajorRegister")
-    assert urls[6].endswith("/MajorLogin")   # V3
+    assert urls[6].endswith("/MajorLogin")   # V1(form)
     form_call = session.calls[4]
     assert form_call["headers"]["Content-Type"] == "application/x-www-form-urlencoded"
     assert form_call["headers"]["X-Forwarded-For"] == "103.109.214.211"
     assert form_call["data"].startswith(
         "uid=8543292972&password=secret&response_type=token&client_type=2")
     assert form_call["data"].endswith("&client_id=100067")
-    v3_login = session.calls[6]
-    assert v3_login["headers"]["Ob_VeR"] == "OB56"
-    assert v3_login["headers"]["Host"] == "loginbp.ppmainecoonghj.com"
-    plain = api.aes_decrypt(v3_login["data"], "V3")
+    v1_form_login = session.calls[6]
+    assert v1_form_login["headers"]["Ob_VeR"] == "OB56"
+    assert v1_form_login["headers"]["Host"] == "loginbp.ppmainecoonghj.com"
+    plain = api.aes_decrypt(v1_form_login["data"], "V1")
+    fields = api.dec_msg(plain)
+    assert fields[22][1] == b"OID3"
+    assert fields[29][1] == b"AT3"
+
+
+def test_cross_matrix_reaches_v3_gop_last(monkeypatch):
+    monkeypatch.setattr(api, "fetch_datadome_cookie", lambda s: None)
+    session = FakeSession({
+        "guest/token:grant": FakeResponse(
+            200, json_data={"code": 0, "data": {
+                "open_id": "OID1", "access_token": "AT1",
+            }}),
+        "oauth/guest/token/grant": FakeResponse(
+            200, json_data={"open_id": "OID3", "access_token": "AT3"}),
+        "MajorRegister": FakeResponse(200, b"\x00" * 64 + api.enc_msg({3: 777})),
+        "MajorLogin": [
+            FakeResponse(503, b"lb down"),   # V2(gop)
+            FakeResponse(503, b"lb down"),   # V2 retry
+            FakeResponse(404, b"no"),        # V1(gop)
+            FakeResponse(404, b"no"),        # V1(form)
+            FakeResponse(404, b"no"),        # V3(form)
+            FakeResponse(200, majorlogin_response()),  # V3(gop)
+        ],
+    })
+    login = api.login_existing(session, "8543292972", "secret", "BD")
+    assert login["variant"] == "V3"
+    assert login["grant"] == "GOP v2"
+    login_calls = [c for c in session.calls if c["url"].endswith("/MajorLogin")]
+    assert len(login_calls) == 6
+    plain = api.aes_decrypt(login_calls[-1]["data"], "V3")
     fields = api.dec_msg(plain)
     assert set(fields) == {7, 22, 23, 29, 57, 83, 93, 99}
-    assert fields[22][1] == b"OID3
+    assert fields[22][1] == b"OID1"
+
+
+def test_grant_without_token_error_has_diag_and_masked_preview():
+    session = FakeSession({
+        "guest/token:grant": FakeResponse(
+            200,
+            content=b'{"code":0,"data":{"open_id":"OID9"}}',
+            json_data={"code": 0, "data": {"open_id": "OID9"}},
+        ),
+    })
+    with pytest.raises(api.ProtocolError) as excinfo:
+        api.gop_grant(session, "8543292972", "secret", None)
+    message = str(excinfo.value)
+    assert "open_id/access_token missing" in message
+    assert "GOP grant HTTP 200" in message
+    assert "has_token=no" in message
+    assert "has_open_id=yes" in message
+    assert "secret" not in message
+
+
+def test_body_preview_extracts_printable_strings_and_masks():
+    body = (
+        b"\x0f\x3d\x6b\x3c\x43\xfa\x1c\x2d\x78\x68\xc8\xca\x64\x49\x8f\x0b\x2f"
+        b'{"type":"access_found","access_code":"access_token",'
+        b'"access_token":"LEAKEDTOKEN123","password":"hunter2"}'
+        + b"\x00\x01\x02" * 10
+    )
+    preview = api.body_preview(body, secrets=("LEAKEDTOKEN123",))
+    assert "access_found" in preview
+    assert "access_code" in preview
+    assert "strings:" in preview
+    assert "hex:" in preview
+    assert "LEAKEDTOKEN123" not in preview
+    assert "hunter2" not in preview
+
+
+def test_error_chain_includes_grant_diag_lines(monkeypatch):
+    monkeypatch.setattr(api, "fetch_datadome_cookie", lambda s: None)
+    access_body = (
+        b"\x0f\x3d\x6b\x3c" * 8
+        + b'{"type":"access_found","access_code":"access_token"}'
+        + b"\x00" * 60
+    )
+    session = FakeSession({
+        "guest/token:grant": FakeResponse(
+            200, content=b'{"code":0,"data":{"open_id":"OID1","access_token":"AT1"}}',
+            json_data={"code": 0, "data": {"open_id": "OID1", "access_token": "AT1"}}),
+        "oauth/guest/token/grant": FakeResponse(
+            200, content=b'{"open_id":"OID3","access_token":"AT3"}',
+            json_data={"open_id": "OID3", "access_token": "AT3"}),
+        "MajorRegister": FakeResponse(200, b"\x00" * 64 + api.enc_msg({3: 777})),
+        "MajorLogin": [
+            FakeResponse(503, b"lb down"),
+            FakeResponse(503, b"lb down"),
+            FakeResponse(404, access_body),
+            FakeResponse(404, access_body),
+            FakeResponse(404, access_body),
+            FakeResponse(404, access_body),
+        ],
+    })
+    with pytest.raises(api.ProtocolError) as excinfo:
+        api.login_existing(session, "8543292972", "secret", "BD")
+    message = str(excinfo.value)
+    assert "GOP grant HTTP 200" in message
+    assert "form grant HTTP 200" in message
+    assert "has_token=yes" in message
+    assert "access_found" in message
+    assert "variant V3" in message
+    assert "grant GOP v2" in message
+    assert "secret" not in message
+    assert "AT1" not in message
+    assert "AT3" not in message
