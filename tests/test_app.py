@@ -293,3 +293,150 @@ def test_antibot_error_json(client, monkeypatch):
     response = client.get("/gen?count=1&region=BD")
     assert response.status_code == 503
     assert "anti-bot" in response.get_json()["error"]
+
+
+# ------------------------- fix round: V3 / diagnostics -------------------------
+
+def test_header_exactness_vs_references(monkeypatch):
+    ref = load_v2()
+    assert api.login_headers("V2") == ref.login_headers()
+    monkeypatch.setattr(api.time, "time", lambda: 1797680793)
+    expected_ob56 = {
+        "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+        "Accept": "*/*",
+        "Accept-Encoding": "deflate, gzip",
+        "Authorization": "Bearer",
+        "X-GA": "v1 1",
+        "X-GA-SV": "1797680793",
+        "X-Forwarded-For": "103.109.214.211",
+        "X-Real-IP": "103.109.214.211",
+        "ReleaseVersion": "OB56",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Unity-Version": "2018.4.12f1",
+        "Host": "loginbp.ppmainecoonghj.com",
+        "PlAy_VeR": "1.135.3",
+        "Ob_VeR": "OB56",
+    }
+    assert api.login_headers("V1") == expected_ob56
+    assert api.login_headers("V3") == expected_ob56
+    assert list(api.login_headers("V3")) == list(expected_ob56)
+
+
+def test_v3_minimal_payload_fields():
+    fields = api.majorlogin_fields("8543292972", "OPENID", "TOKEN", "BD", "V3")
+    assert fields == {
+        7: "1.135.3", 22: "OPENID", 23: "4", 29: "TOKEN",
+        57: "7428b253defc164018c604a1ebbfebdf", 83: "2019121489",
+        93: "android", 99: "4",
+    }
+    plain = api.aes_decrypt(
+        api.majorlogin_payload("8543292972", "OPENID", "TOKEN", "BD", "V3"), "V3")
+    assert api.dec_msg(plain)[22][1] == b"OPENID"
+
+
+def test_503_retry_then_success_same_variant(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: sleeps.append(seconds))
+    session = FakeSession({
+        "MajorLogin": [
+            FakeResponse(503, b"<html>503 Service Unavailable</html>"),
+            FakeResponse(200, majorlogin_response()),
+        ],
+    })
+    login = api.login_with_grant(
+        session, "8543292972",
+        {"open_id": "OPENID", "access_token": "TOKEN"}, "BD",
+    )
+    assert login["variant"] == "V2"
+    assert len(session.calls) == 2
+    assert api.RETRY_503_DELAY_SECONDS in sleeps
+
+
+def test_503_twice_moves_to_next_variant():
+    session = FakeSession({
+        "MajorLogin": [
+            FakeResponse(503, b"lb down"),
+            FakeResponse(503, b"lb down again"),
+            FakeResponse(200, majorlogin_response()),
+        ],
+    })
+    login = api.login_with_grant(
+        session, "8543292972",
+        {"open_id": "OPENID", "access_token": "TOKEN"}, "BD",
+    )
+    assert login["variant"] == "V1"
+    assert len(session.calls) == 3
+
+
+def test_404_body_preview_in_error():
+    body = b'{"error":"route not found for MajorLogin"}' + b"x" * 109
+    assert len(body) == 151
+    session = FakeSession({
+        "MajorLogin": [
+            FakeResponse(503, b"lb down"),
+            FakeResponse(503, b"lb down"),
+            FakeResponse(404, body),
+        ],
+        "oauth/guest/token/grant": FakeResponse(
+            404, b'{"error":"grant route missing"}'),
+    })
+    with pytest.raises(api.ProtocolError) as excinfo:
+        api._login_all_variants(
+            session, "8543292972", "secret", "BD", None,
+            gop_grant_data={"open_id": "OPENID", "access_token": "TOKEN"},
+        )
+    message = str(excinfo.value)
+    assert "MajorLogin HTTP 404" in message
+    assert "151 bytes" in message
+    assert "variant V1" in message
+    assert "grant GOP v2" in message
+    assert "route not found for MajorLogin" in message
+    assert "form grant HTTP 404" in message
+    assert "variant V3" in message
+    assert "grant form" in message
+    assert "grant route missing" in message
+    assert "secret" not in message
+    assert "TOKEN" not in message
+
+
+def test_v3_exact_flow_after_v2_v1_fail(monkeypatch):
+    monkeypatch.setattr(api, "fetch_datadome_cookie", lambda s: None)
+    session = FakeSession({
+        "guest/token:grant": FakeResponse(
+            200, json_data={"code": 0, "data": {
+                "open_id": "OID1", "access_token": "AT1",
+            }}),
+        "oauth/guest/token/grant": FakeResponse(
+            200, json_data={"open_id": "OID3", "access_token": "AT3"}),
+        "MajorRegister": FakeResponse(200, b"\x00" * 64 + api.enc_msg({3: 777})),
+        "MajorLogin": [
+            FakeResponse(503, b"lb down"),
+            FakeResponse(503, b"lb down"),
+            FakeResponse(404, b"not here"),
+            FakeResponse(200, majorlogin_response()),
+        ],
+    })
+    login = api.login_existing(session, "8543292972", "secret", "BD")
+    assert login["variant"] == "V3"
+    assert login["grant"] == "form"
+    urls = [call["url"] for call in session.calls]
+    assert urls[0].endswith("/api/v2/oauth/guest/token:grant")
+    assert urls[1].endswith("/MajorLogin")   # V2
+    assert urls[2].endswith("/MajorLogin")   # V2 503 retry
+    assert urls[3].endswith("/MajorLogin")   # V1
+    assert urls[4] == "https://ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant"
+    assert urls[5].endswith("/MajorRegister")
+    assert urls[6].endswith("/MajorLogin")   # V3
+    form_call = session.calls[4]
+    assert form_call["headers"]["Content-Type"] == "application/x-www-form-urlencoded"
+    assert form_call["headers"]["X-Forwarded-For"] == "103.109.214.211"
+    assert form_call["data"].startswith(
+        "uid=8543292972&password=secret&response_type=token&client_type=2")
+    assert form_call["data"].endswith("&client_id=100067")
+    v3_login = session.calls[6]
+    assert v3_login["headers"]["Ob_VeR"] == "OB56"
+    assert v3_login["headers"]["Host"] == "loginbp.ppmainecoonghj.com"
+    plain = api.aes_decrypt(v3_login["data"], "V3")
+    fields = api.dec_msg(plain)
+    assert set(fields) == {7, 22, 23, 29, 57, 83, 93, 99}
+    assert fields[22][1] == b"OID3
