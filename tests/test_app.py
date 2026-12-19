@@ -1,0 +1,295 @@
+import base64
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import app as api  # noqa: E402
+
+
+def load_v2():
+    path = Path.home() / "workspace/ff-like-v2/ff_like_v2.py"
+    spec = importlib.util.spec_from_file_location("ff_like_v2_ref", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def fake_jwt(exp=1999999999, region="BD"):
+    def b64(obj):
+        return base64.urlsafe_b64encode(
+            json.dumps(obj, separators=(",", ":")).encode()
+        ).decode().rstrip("=")
+    return b64({"alg": "HS256", "typ": "JWT"}) + "." + b64(
+        {"exp": exp, "lock_region": region, "account_id": 123456}
+    ) + ".sig"
+
+
+def majorlogin_response(token=None):
+    token = token or fake_jwt()
+    return b"\x00" * 64 + api.enc_msg({
+        1: 123456,
+        2: "BD",
+        8: token,
+        10: "clientbp.ppmainecoonghj.com",
+    })
+
+
+def profile_response(likes=2632):
+    inner = api.enc_msg({
+        1: 5159752466,
+        3: "TestName",
+        4: "Hello BD",
+        5: "BD",
+        6: 57,
+        21: likes,
+    })
+    return api.enc_msg({1: inner})
+
+
+class FakeResponse:
+    def __init__(self, status_code=200, content=b"", json_data=None):
+        self.status_code = status_code
+        self.content = content
+        self._json = json_data
+        self.text = content.decode(errors="replace") if content else ""
+
+    def json(self):
+        if self._json is None:
+            raise ValueError("no json")
+        return self._json
+
+
+class FakeSession:
+    """Routes by URL; values may be a response or a list consumed in order."""
+
+    def __init__(self, routes):
+        self.routes = {k: list(v) if isinstance(v, list) else [v]
+                       for k, v in routes.items()}
+        self.calls = []
+
+    def post(self, url, headers=None, data=None, timeout=None):
+        self.calls.append({"url": url, "headers": headers or {}, "data": data})
+        for marker, responses in self.routes.items():
+            if marker in url:
+                if len(responses) > 1:
+                    return responses.pop(0)
+                return responses[0]
+        raise AssertionError(f"unexpected URL {url}")
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(api.time, "sleep", lambda *_: None)
+    api._info_cache.clear()
+    monkeypatch.delenv("API_KEY", raising=False)
+
+
+@pytest.fixture
+def client():
+    api.app.config.update(TESTING=True)
+    return api.app.test_client()
+
+
+# ------------------------- protocol vectors -------------------------
+
+def test_payload_vectors_match_ff_like_v2():
+    ref = load_v2()
+    assert api.like_payload(5159752466, "BD", "V2") == ref.like_payload(5159752466, "BD")
+    assert api.profile_payload(5159752466, "V2") == ref.profile_payload(5159752466)
+
+    ts = "2026-12-19 17:33:18"
+    ours = api.majorlogin_fields("8543292972", "OPENID", "TOKEN", "BD", "V2", ts)
+    theirs = ref.majorlogin_fields("8543292972", "OPENID", "TOKEN", "BD")
+    theirs[3] = ts
+    assert ours == theirs
+    assert api.enc_msg(ours) == ref.enc_msg(theirs)
+    assert api.majorlogin_payload(
+        "8543292972", "OPENID", "TOKEN", "BD", "V2", ts
+    ) == ref.aes_encrypt(ref.enc_msg(theirs))
+
+
+def test_ob56_variant_only_changes_known_values():
+    ts = "2026-12-19 17:33:18"
+    v2 = api.majorlogin_fields("8543292972", "OPENID", "TOKEN", "BD", "V2", ts)
+    v1 = api.majorlogin_fields("8543292972", "OPENID", "TOKEN", "BD", "V1", ts)
+    changed = {k for k in v2 if v2[k] != v1[k]}
+    assert changed == {7, 83}
+    assert v1[7] == "1.135.3"
+    assert v1[83] == "2019121489"
+    plain = api.aes_decrypt(
+        api.majorlogin_payload("8543292972", "OPENID", "TOKEN", "BD", "V1", ts),
+        "V1",
+    )
+    assert api.dec_msg(plain)[26][1] == b"BD"
+
+
+def test_parse_majorlogin_and_profile():
+    token = fake_jwt()
+    parsed = api.parse_majorlogin(majorlogin_response(token))
+    assert parsed["token"] == token
+    assert parsed["region"] == "BD"
+    assert parsed["exp"] == 1999999999
+
+    encrypted = api.aes_encrypt(api.enc_msg({8: token}), "V1")
+    assert api.parse_majorlogin(encrypted)["token"] == token
+
+    profile = api.parse_profile(profile_response())
+    assert profile == {
+        "uid": 5159752466,
+        "nickname": "TestName",
+        "region": "BD",
+        "level": 57,
+        "likes": 2632,
+        "bio": "Hello BD",
+    }
+
+
+def test_login_variant_order_v2_first(monkeypatch):
+    session = FakeSession({
+        "MajorLogin": FakeResponse(200, majorlogin_response()),
+    })
+    monkeypatch.setattr(api, "fetch_datadome_cookie", lambda s: "cookie123")
+    monkeypatch.setattr(api, "gop_grant", lambda s, uid, pwd, cookie=None: {
+        "open_id": "OPENID", "access_token": "TOKEN",
+    })
+    login = api.login_existing(session, "8543292972", "secret", "BD")
+    assert login["variant"] == "V2"
+    assert session.calls[0]["headers"]["ReleaseVersion"] == "OB55"
+    assert session.calls[0]["headers"]["Cookie"] == "datadome=cookie123"
+
+
+def test_antibot_stops_login():
+    session = FakeSession({
+        "MajorLogin": FakeResponse(200, b"Protection Bypass"),
+    })
+    with pytest.raises(api.AntiBotError):
+        api.login_with_grant(
+            session, "8543292972",
+            {"open_id": "OPENID", "access_token": "TOKEN"}, "BD",
+        )
+    assert len(session.calls) == 1
+
+
+def test_create_guest_full_flow_with_mocked_session(monkeypatch):
+    session = FakeSession({
+        "api-sdk.datadome.co": FakeResponse(
+            200, json_data={"status": 200, "cookie": "datadome=abc; Path=/"}
+        ),
+        "guest:register": FakeResponse(
+            200, json_data={"code": 0, "data": {"uid": 8543292972}}
+        ),
+        "guest/token:grant": FakeResponse(
+            200, json_data={"code": 0, "data": {
+                "open_id": "OPENID", "access_token": "TOKEN",
+            }}
+        ),
+        "MajorRegister": FakeResponse(200, b"\x00" * 64 + api.enc_msg({3: 123456})),
+        "MajorLogin": FakeResponse(200, majorlogin_response()),
+    })
+    guest = api.create_guest_account(session, "BD")
+    assert guest["uid"] == "8543292972"
+    assert guest["password"].startswith("FF")
+    assert guest["region"] == "BD"
+    urls = [call["url"] for call in session.calls]
+    assert "guest:register" in urls[1]
+    assert "MajorRegister" in urls[3]
+    assert "MajorLogin" in urls[4]
+
+
+# ------------------------- Flask endpoints -------------------------
+
+def test_root_and_validation(client):
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "online"
+    assert client.get("/info?uid=abc").status_code == 400
+    assert client.get("/like?target_uid=abc").status_code == 400
+
+
+def test_info_endpoint_with_mocked_session(client, monkeypatch):
+    monkeypatch.setattr(api, "get_info_token", lambda s, region: {
+        "token": fake_jwt(), "exp": 1999999999, "region": "BD",
+        "variant": "V2", "cached_until": 9999999999,
+    })
+    session = FakeSession({
+        "GetPlayerPersonalShow": FakeResponse(200, profile_response()),
+    })
+    monkeypatch.setattr(api, "get_session", lambda: session)
+    response = client.get("/info?uid=5159752466&region=BD")
+    assert response.status_code == 200
+    profile = response.get_json()["profile"]
+    assert profile["nickname"] == "TestName"
+    assert profile["likes"] == 2632
+
+
+def test_gen_endpoint_and_api_key_gate(client, monkeypatch):
+    monkeypatch.setenv("API_KEY", "test-key")
+    assert client.get("/gen?count=1").status_code == 401
+
+    monkeypatch.setattr(api, "create_guest_account", lambda s, region: {
+        "uid": "8543292972", "password": "FFTEST", "region": "BD",
+        "jwt_token": fake_jwt(), "exp": 1999999999, "variant": "V2",
+    })
+    response = client.get(
+        "/gen?count=1&region=BD", headers={"X-API-Key": "test-key"}
+    )
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["created"] == 1
+    assert data["accounts"][0]["uid"] == "8543292972"
+
+
+def test_like_endpoint_honest_empty_200(client, monkeypatch):
+    guests = iter([
+        {"uid": "1111111111", "password": "FF1", "region": "BD",
+         "jwt_token": fake_jwt(), "exp": 1999999999, "variant": "V2"},
+    ])
+    monkeypatch.setattr(api, "create_guest_account", lambda s, region: next(guests))
+    session = FakeSession({
+        "GetPlayerPersonalShow": [
+            FakeResponse(200, profile_response(2632)),
+            FakeResponse(200, profile_response(2632)),
+            FakeResponse(200, profile_response(2632)),
+            FakeResponse(200, profile_response(2632)),
+        ],
+        "LikeProfile": FakeResponse(200, b""),
+    })
+    monkeypatch.setattr(api, "get_session", lambda: session)
+    response = client.get("/like?target_uid=5159752466&count=1&region=BD")
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["before"] == 2632
+    assert data["after"] == 2632
+    assert data["added"] == 0
+    assert data["attempts"][0]["len"] == 0
+    assert "count হয়নি" in data["attempts"][0]["note"]
+
+
+def test_jwt_post_endpoint(client, monkeypatch):
+    monkeypatch.setattr(api, "login_existing", lambda s, uid, pwd, region: {
+        "token": fake_jwt(), "exp": 1999999999, "region": "BD", "variant": "V2",
+    })
+    response = client.post("/jwt", json={
+        "uid": "8543292972", "pass": "secret", "region": "BD",
+    })
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["jwt_token"] == fake_jwt()
+    assert data["exp"] == 1999999999
+
+
+def test_antibot_error_json(client, monkeypatch):
+    def blocked(session, region):
+        raise api.AntiBotError(
+            "Garena anti-bot protection এই সার্ভারের IP থেকে request আটকেছে"
+        )
+    monkeypatch.setattr(api, "create_guest_account", blocked)
+    response = client.get("/gen?count=1&region=BD")
+    assert response.status_code == 503
+    assert "anti-bot" in response.get_json()["error"]
