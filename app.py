@@ -347,19 +347,45 @@ def is_antibot_body(body: bytes) -> bool:
     return any(word in lower for word in (b"protection", b"bypass", b"datadome"))
 
 
+def _mask_preview_text(text: str, secrets: tuple[str, ...] = ()) -> str:
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    # Generic masking for credential-looking JSON/form values in previews.
+    text = re.sub(
+        r'("(?:access_token|password|pass|open_id)"\s*:\s*")[^"]*(")',
+        r"\1***\2", text,
+    )
+    text = re.sub(
+        r"((?:access_token|password|pass|open_id)=)[^&\s\"']+",
+        r"\1***", text,
+    )
+    return text
+
+
 def body_preview(body: bytes, secrets: tuple[str, ...] = ()) -> str:
-    """First 120 bytes as printable text, else hex; mask known secrets."""
-    raw = (body or b"")[:120]
+    """Readable preview: printable text, else extracted ASCII strings + hex.
+
+    Binary Garena error bodies often embed a JSON fragment (e.g.
+    {"type":"access_found","access_code":"access_token"}) — surfacing the
+    printable strings makes the actual error readable in a screenshot.
+    """
+    raw = body or b""
     if not raw:
         return "(empty)"
-    printable = sum(1 for byte in raw if byte in (9, 10, 13) or 32 <= byte <= 126)
-    if printable / len(raw) >= 0.85:
-        text = raw.decode(errors="replace")
-        for secret in secrets:
-            if secret:
-                text = text.replace(secret, "***")
-        return text
-    return "hex:" + raw.hex()
+    head = raw[:240]
+    printable = sum(1 for byte in head if byte in (9, 10, 13) or 32 <= byte <= 126)
+    if printable / len(head) >= 0.85:
+        return _mask_preview_text(head[:160].decode(errors="replace"), secrets)
+    strings = [
+        match.decode("ascii", errors="ignore")
+        for match in re.findall(rb"[\x20-\x7e]{4,}", raw)
+    ]
+    strings_text = _mask_preview_text(" ".join(strings)[:220], secrets)
+    hex_head = raw[:48].hex()
+    if strings_text.strip():
+        return f'strings: "{strings_text}" | hex:{hex_head}'
+    return "hex:" + raw[:120].hex()
 
 
 def _diagnostic(stage: str, response: Any, variant: Optional[str] = None,
@@ -372,6 +398,19 @@ def _diagnostic(stage: str, response: Any, variant: Optional[str] = None,
     if grant:
         parts.append(f"grant {grant}")
     return ", ".join(parts) + f" — body: {body_preview(body, secrets)}"
+
+
+def _grant_diag(stage: str, response: Any, data: Optional[dict[str, Any]]) -> str:
+    """One-line grant/register outcome for the error chain (no secret values)."""
+    body = getattr(response, "content", b"") or b""
+    data = data or {}
+    has_token = "yes" if data.get("access_token") else "no"
+    has_open = "yes" if data.get("open_id") else "no"
+    has_uid = "yes" if data.get("uid") else "no"
+    return (
+        f"{stage} HTTP {response.status_code}, {len(body)} bytes, "
+        f"has_token={has_token}, has_open_id={has_open}, has_uid={has_uid}"
+    )
 
 
 def check_response(response: Any, stage: str, variant: Optional[str] = None,
@@ -740,7 +779,8 @@ def _msdk_ua() -> str:
     )
 
 
-def register_guest(session: Any, password: str, cookie: Optional[str]) -> str:
+def register_guest(session: Any, password: str,
+                   cookie: Optional[str]) -> tuple[str, str]:
     payload_obj = {
         "app_id": GOP_CLIENT_ID,
         "client_type": 2,
@@ -773,10 +813,15 @@ def register_guest(session: Any, password: str, cookie: Optional[str]) -> str:
             f"Guest register failed (code={payload.get('code')}, msg={payload.get('msg')}) — "
             + _diagnostic("Guest register", response, secrets=(password,))
         )
-    uid = str((payload.get("data") or {}).get("uid", "")).strip()
+    data = payload.get("data") or {}
+    uid = str(data.get("uid", "")).strip()
     if not uid:
-        raise ProtocolError("Guest register: uid missing")
-    return uid
+        raise ProtocolError(
+            "Guest register: uid missing — "
+            + _grant_diag("Guest register", response, data)
+            + " — body: " + body_preview(response.content, (password,))
+        )
+    return uid, _grant_diag("Guest register", response, data)
 
 
 def gop_grant(session: Any, uid: str, password: str,
@@ -819,9 +864,12 @@ def gop_grant(session: Any, uid: str, password: str,
     if not data.get("open_id") or not data.get("access_token"):
         raise ProtocolError(
             "GOP grant: open_id/access_token missing — "
-            + _diagnostic("GOP grant", response, grant="GOP v2", secrets=(password,))
+            + _grant_diag("GOP grant", response, data)
+            + " — body: " + body_preview(response.content, (password,))
         )
-    return data
+    result = dict(data)
+    result["_diag"] = _grant_diag("GOP grant", response, data)
+    return result
 
 
 def form_grant(session: Any, uid: str, password: str,
@@ -859,11 +907,15 @@ def form_grant(session: Any, uid: str, password: str,
     data = payload_json.get("data") if isinstance(payload_json.get("data"), dict) else payload_json
     if not data.get("open_id") or not data.get("access_token"):
         raise ProtocolError(
-            "form grant: open_id/access_token missing — " + _diagnostic(
-                "form grant", response, variant="V3", grant="form",
-                secrets=(password,))
+            "form grant: open_id/access_token missing — "
+            + _grant_diag("form grant", response, data)
+            + " — body: " + body_preview(response.content, (password,))
         )
-    return {"open_id": str(data["open_id"]), "access_token": str(data["access_token"])}
+    return {
+        "open_id": str(data["open_id"]),
+        "access_token": str(data["access_token"]),
+        "_diag": _grant_diag("form grant", response, data),
+    }
 
 
 def _xor_open_id(open_id: str) -> bytes:
@@ -1042,52 +1094,82 @@ def login_with_grant(session: Any, uid: str, grant: dict[str, Any], region: str,
     raise ProtocolError(" | ".join(errors))
 
 
-def _login_v3(session: Any, uid: str, password: str, region: str,
-              cookie: Optional[str]) -> dict[str, Any]:
-    """Reference OB56 local flow: form grant -> MajorRegister -> minimal login."""
-    grant = form_grant(session, uid, password, cookie)
-    # Reference ignores MajorRegister result; only MajorLogin decides.
-    try:
-        major_register_v3(
-            session, str(grant["open_id"]), str(grant["access_token"]), cookie)
-    except (AntiBotError, RateLimitError):
-        raise
-    except ProtocolError:
-        pass
-    return _major_login_with_503_retry(
-        session, uid, str(grant["open_id"]), str(grant["access_token"]),
-        region, "V3", cookie, "form",
-    )
-
-
 def _login_all_variants(session: Any, uid: str, password: str, region: str,
                         cookie: Optional[str],
                         gop_grant_data: Optional[dict[str, Any]] = None
                         ) -> dict[str, Any]:
-    """V2 -> V1 (GOP grant), then V3 exact reference flow (form grant)."""
+    """Cross-matrix: V2(gop) → V1(gop) → V1(form) → V3(form) → V3(gop).
+
+    Live evidence (2026-12-19, Vercel): V2 503, V1/V3 HTTP 404 with body
+    JSON fragment {"type":"access_found","access_code":"access_token"} —
+    the MajorLogin backend may be rejecting the grant token type, so each
+    OB56 variant is tried with BOTH grant tokens.  Grant step outcomes
+    (HTTP status, byte count, has_token) are included in the error chain.
+    """
     errors: list[str] = []
-    grant = gop_grant_data
-    if grant is None:
+    grants: dict[str, Optional[dict[str, Any]]] = {"GOP v2": gop_grant_data, "form": None}
+    grant_tried: set[str] = set()
+    if gop_grant_data is not None:
+        grant_tried.add("GOP v2")
+        if gop_grant_data.get("_diag"):
+            errors.append(str(gop_grant_data["_diag"]))
+
+    def ensure_grant(kind: str) -> Optional[dict[str, Any]]:
+        if kind in grant_tried:
+            return grants[kind]
+        grant_tried.add(kind)
         try:
-            grant = gop_grant(session, uid, password, cookie)
+            grants[kind] = (
+                gop_grant(session, uid, password, cookie) if kind == "GOP v2"
+                else form_grant(session, uid, password, cookie)
+            )
+            if grants[kind] and grants[kind].get("_diag"):
+                errors.append(str(grants[kind]["_diag"]))
         except (AntiBotError, RateLimitError):
             raise
         except ProtocolError as exc:
             errors.append(str(exc))
-    if grant is not None:
+            grants[kind] = None
+        return grants[kind]
+
+    registered = False
+
+    def ensure_registered(grant: dict[str, Any]) -> None:
+        # Reference flow registers before minimal login; result ignored,
+        # only MajorLogin decides.  Once per login attempt chain.
+        nonlocal registered
+        if registered:
+            return
+        registered = True
         try:
-            return login_with_grant(session, uid, grant, region, cookie)
+            major_register_v3(
+                session, str(grant["open_id"]), str(grant["access_token"]), cookie)
+        except (AntiBotError, RateLimitError):
+            raise
+        except ProtocolError:
+            pass
+
+    plan = (
+        ("V2", "GOP v2"), ("V1", "GOP v2"), ("V1", "form"),
+        ("V3", "form"), ("V3", "GOP v2"),
+    )
+    for index, (variant, kind) in enumerate(plan):
+        grant = ensure_grant(kind)
+        if grant is None:
+            continue
+        if kind == "form":
+            ensure_registered(grant)
+        if index:
+            time.sleep(ATTEMPT_DELAY_SECONDS)
+        try:
+            return _major_login_with_503_retry(
+                session, uid, str(grant["open_id"]),
+                str(grant["access_token"]), region, variant, cookie, kind,
+            )
         except (AntiBotError, RateLimitError):
             raise
         except ProtocolError as exc:
             errors.append(str(exc))
-    time.sleep(ATTEMPT_DELAY_SECONDS)
-    try:
-        return _login_v3(session, uid, password, region, cookie)
-    except (AntiBotError, RateLimitError):
-        raise
-    except ProtocolError as exc:
-        errors.append(str(exc))
     raise ProtocolError("JWT login সব variant-এ ব্যর্থ: " + " | ".join(errors))
 
 
@@ -1103,7 +1185,7 @@ def create_guest_account(session: Any, region: str) -> dict[str, Any]:
     region = normalise_region(region)
     cookie = fetch_datadome_cookie(session)
     password = "FF" + secrets.token_hex(6).upper()
-    uid = register_guest(session, password, cookie)
+    uid, register_diag = register_guest(session, password, cookie)
     grant = gop_grant(session, uid, password, cookie)
 
     account_id = None
@@ -1125,9 +1207,14 @@ def create_guest_account(session: Any, region: str) -> dict[str, Any]:
         # Some already-created guests can still MajorLogin; let login decide.
         pass
 
-    login = _login_all_variants(
-        session, uid, password, region, cookie, gop_grant_data=grant
-    )
+    try:
+        login = _login_all_variants(
+            session, uid, password, region, cookie, gop_grant_data=grant
+        )
+    except (AntiBotError, RateLimitError):
+        raise
+    except ProtocolError as exc:
+        raise ProtocolError(f"{register_diag} | {exc}") from exc
     return {
         "uid": uid,
         "password": password,
