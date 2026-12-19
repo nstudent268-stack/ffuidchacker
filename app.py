@@ -51,6 +51,8 @@ GOP_CLIENT_SECRET = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b
 GOP_BASE = "https://ffmconnect.live.gop.garenanow.com"
 GOP_GRANT_PATH = "/api/v2/oauth/guest/token:grant"
 REGISTER_URL = "https://100067.connect.garena.com/api/v2/oauth/guest:register"
+LEGACY_GRANT_URL = "https://100067.connect.garena.com/oauth/guest/token/grant"
+NEWBIE_URL = "https://loginbp.ppmainecoonghj.com/ChooseNewbieChoice"
 DATADOME_URL = "https://api-sdk.datadome.co/sdk/"
 DATADOME_KEY = "AE3F04AD3F0D3A462481A337485081"
 DATADOME_UA = "okhttp/4.12.0"
@@ -75,8 +77,8 @@ LOGIN_UA = "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
 MSDK_VERSION = "4.0.44"
 MSDK_BUILD = "2019118525"
 
-# V2 is the live-proven OB55 combination and is always attempted first.
-# V1 keeps the same full fingerprint, changing only the known OB56 values.
+# V1 (OB56 full fingerprint) is attempted first: V2 (OB55) returned
+# HAProxy HTTP 503 three times live, so it is now the last resort.
 VARIANTS = {
     "V2": {
         "ob": "OB55",
@@ -105,7 +107,7 @@ VARIANTS = {
         "ga_sv": None,
     },
 }
-VARIANT_ORDER = ("V2", "V1", "V3")
+VARIANT_ORDER = ("V1", "V3", "V2")
 
 CLUSTERS = {
     "GLOBAL_BP": {
@@ -202,6 +204,10 @@ class AntiBotError(ProtocolError):
 
 class RateLimitError(ProtocolError):
     status_code = 429
+
+
+class AccountNotFoundError(ProtocolError):
+    """MajorLogin says the game account does not exist yet (404 body)."""
 
 
 # ---------------------------------------------------------------------------
@@ -872,6 +878,56 @@ def gop_grant(session: Any, uid: str, password: str,
     return result
 
 
+def legacy_grant(session: Any, uid: str, password: str,
+                 cookie: Optional[str] = None) -> dict[str, Any]:
+    """auto_gen.py get_token_legacy: form grant on connect.garena.com.
+
+    This is the grant the live-proven fresh-guest sequence uses before
+    MajorRegister -> ChooseNewbieChoice -> MajorLogin.
+    """
+    headers = _with_cookie({
+        "User-Agent": _msdk_ua(),
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+        "Connection": "Keep-Alive",
+    }, cookie)
+    response = session.post(
+        LEGACY_GRANT_URL,
+        headers=headers,
+        data={
+            "uid": uid,
+            "password": password,
+            "response_type": "token",
+            "client_type": "2",
+            "client_secret": GOP_CLIENT_SECRET,
+            "client_id": str(GOP_CLIENT_ID),
+        },
+        timeout=REQUEST_TIMEOUT,
+    )
+    check_response(response, "legacy grant", grant="legacy", secrets=(password,))
+    if response.status_code != 200:
+        raise ProtocolError(_diagnostic(
+            "legacy grant", response, grant="legacy", secrets=(password,)))
+    try:
+        data = response.json()
+    except Exception as exc:
+        raise ProtocolError(
+            "legacy grant bad JSON — " + _diagnostic(
+                "legacy grant", response, grant="legacy", secrets=(password,))
+        ) from exc
+    if not data.get("open_id") or not data.get("access_token"):
+        raise ProtocolError(
+            "legacy grant: open_id/access_token missing — "
+            + _grant_diag("legacy grant", response, data)
+            + " — body: " + body_preview(response.content, (password,))
+        )
+    return {
+        "open_id": str(data["open_id"]),
+        "access_token": str(data["access_token"]),
+        "_diag": _grant_diag("legacy grant", response, data),
+    }
+
+
 def form_grant(session: Any, uid: str, password: str,
                cookie: Optional[str] = None) -> dict[str, Any]:
     """Reference OB56 local-flow grant (V3): form POST, exact headers/body."""
@@ -923,10 +979,17 @@ def _xor_open_id(open_id: str) -> bytes:
     return bytes(byte ^ _XOR_KEY[i % len(_XOR_KEY)] for i, byte in enumerate(raw))
 
 
+def _auto_gen_nickname() -> str:
+    """auto_gen.py generate_nickname: superscript digits + 'MasteR'."""
+    number = random.randint(10000, 99999)
+    superscript = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+    return str(number).translate(superscript) + "MasteR"
+
+
 def major_register(session: Any, open_id: str, access_token: str,
                    cookie: Optional[str] = None,
-                   nickname: Optional[str] = None) -> Optional[int]:
-    nick = (nickname or f"FF{secrets.randbelow(90000) + 10000}")[:12]
+                   nickname: Optional[str] = None) -> tuple[Optional[int], str]:
+    nick = (nickname or _auto_gen_nickname())[:12]
     fields = {
         1: nick,
         2: access_token,
@@ -965,17 +1028,25 @@ def major_register(session: Any, open_id: str, access_token: str,
         raise ProtocolError(_diagnostic(
             "MajorRegister", response, secrets=(access_token, open_id)))
     # Response may have a 64-byte prefix; account id is field 3 when present.
+    account_id = None
     for offset in (64, 0):
         if offset < len(response.content):
             fields_out = dec_msg(response.content, offset, lenient=True)
             account = fields_out.get(3)
             if account and account[0] == 0 and int(account[1]) > 0:
-                return int(account[1])
-    return None
+                account_id = int(account[1])
+                break
+    diag = (
+        f"MajorRegister HTTP {response.status_code}, "
+        f"{len(response.content)} bytes, "
+        f"has_account_id={'yes' if account_id else 'no'} — body: "
+        + body_preview(response.content, (access_token, open_id))
+    )
+    return account_id, diag
 
 
 def major_register_v3(session: Any, open_id: str, access_token: str,
-                      cookie: Optional[str] = None) -> Optional[int]:
+                      cookie: Optional[str] = None) -> tuple[Optional[int], str]:
     """Reference OB56 MajorRegister exactly (fields, XOR key, double pad)."""
     nick = f"r4a_{time.strftime('%M%S')}"[:12]
     xor_key = bytes([207, 207, 207, 205, 207, 206, 200, 207] * 4)
@@ -1012,13 +1083,90 @@ def major_register_v3(session: Any, open_id: str, access_token: str,
         raise ProtocolError(_diagnostic(
             "MajorRegister", response, variant="V3", grant="form",
             secrets=(access_token, open_id)))
+    account_id = None
     for offset in (64, 0):
         if offset < len(response.content):
             fields_out = dec_msg(response.content, offset, lenient=True)
             account = fields_out.get(3)
             if account and account[0] == 0 and int(account[1]) > 0:
-                return int(account[1])
-    return None
+                account_id = int(account[1])
+                break
+    diag = (
+        f"MajorRegister HTTP {response.status_code}, "
+        f"{len(response.content)} bytes, variant V3, grant form, "
+        f"has_account_id={'yes' if account_id else 'no'} — body: "
+        + body_preview(response.content, (access_token, open_id))
+    )
+    return account_id, diag
+
+
+def choose_newbie_choice(session: Any, account_id: int,
+                         cookie: Optional[str] = None,
+                         choice: int = 3) -> str:
+    """auto_gen.py send_newbie_choice: {1: account_id, 2: 1, 3: choice}.
+
+    OB55 AES + headers exactly as the proven generator.  Returns a
+    diagnostic line; raises ProtocolError with the body preview on
+    non-200 so the step is never invisible in the error chain.
+    """
+    body = aes_encrypt(enc_msg({1: int(account_id), 2: 1, 3: int(choice)}), "V2")
+    headers = _with_cookie({
+        "Host": "loginbp.ppmainecoonghj.com",
+        "User-Agent": LOGIN_UA,
+        "Accept": "*/*",
+        "Accept-Encoding": "deflate, gzip",
+        "X-GA-SV": "1789636317",
+        "Authorization": "Bearer",
+        "X-GA": "v1 1",
+        "ReleaseVersion": "OB55",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Unity-Version": "2018.4.12f1",
+        "Content-Length": str(len(body)),
+    }, cookie)
+    response = session.post(
+        NEWBIE_URL, headers=headers, data=body, timeout=REQUEST_TIMEOUT,
+    )
+    check_response(response, "ChooseNewbieChoice")
+    if response.status_code != 200:
+        raise ProtocolError(_diagnostic("ChooseNewbieChoice", response))
+    return (
+        f"ChooseNewbieChoice HTTP {response.status_code}, "
+        f"{len(response.content)} bytes — body: "
+        + body_preview(response.content)
+    )
+
+
+def register_game_account(session: Any, grant: dict[str, Any],
+                          cookie: Optional[str], diags: list[str]) -> Optional[int]:
+    """MajorRegister (nickname retries) -> ChooseNewbieChoice.
+
+    Appends a diagnostic line for every step to ``diags``.  Anti-bot /
+    rate-limit propagate; other failures are recorded and MajorLogin
+    still gets its chance to decide.
+    """
+    account_id = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(ATTEMPT_DELAY_SECONDS)
+        try:
+            account_id, diag = major_register(
+                session, str(grant["open_id"]), str(grant["access_token"]), cookie
+            )
+            diags.append(diag)
+            if account_id:
+                break
+        except (AntiBotError, RateLimitError):
+            raise
+        except Exception as exc:
+            diags.append(str(exc))
+    if account_id:
+        try:
+            diags.append(choose_newbie_choice(session, account_id, cookie))
+        except (AntiBotError, RateLimitError):
+            raise
+        except Exception as exc:
+            diags.append(str(exc))
+    return account_id
 
 
 def _major_login_once(session: Any, uid: str, open_id: str, access_token: str,
@@ -1034,11 +1182,23 @@ def _major_login_once(session: Any, uid: str, open_id: str, access_token: str,
     )
     check_response(response, "MajorLogin", variant=variant, grant=grant,
                    secrets=(access_token, open_id))
+    lowered_early = (response.content or b"").lower()
+    if b"account_not_found" in lowered_early or b"account not found" in lowered_early:
+        raise AccountNotFoundError(
+            "MajorLogin account_not_found — " + _diagnostic(
+                "MajorLogin", response, variant=variant, grant=grant,
+                secrets=(access_token, open_id)))
     if response.status_code != 200:
         raise ProtocolError(_diagnostic(
             "MajorLogin", response, variant=variant, grant=grant,
             secrets=(access_token, open_id)))
-    if b"loophole" in response.content.lower():
+    lowered = response.content.lower()
+    if b"account_not_found" in lowered or b"account not found" in lowered:
+        raise AccountNotFoundError(
+            "MajorLogin account_not_found — " + _diagnostic(
+                "MajorLogin", response, variant=variant, grant=grant,
+                secrets=(access_token, open_id)))
+    if b"loophole" in lowered:
         raise ProtocolError(
             "MajorLogin loophole rejection — " + _diagnostic(
                 "MajorLogin", response, variant=variant, grant=grant,
@@ -1077,9 +1237,9 @@ def _major_login_with_503_retry(session: Any, uid: str, open_id: str,
 def login_with_grant(session: Any, uid: str, grant: dict[str, Any], region: str,
                      cookie: Optional[str] = None,
                      allow_register_retry: bool = True) -> dict[str, Any]:
-    """GOP-grant variants only: V2 (proven OB55), then V1 (OB56 full)."""
+    """GOP-grant variants only: V1 (OB56 full), then V2 (OB55, last resort)."""
     errors: list[str] = []
-    for index, variant in enumerate(("V2", "V1")):
+    for index, variant in enumerate(("V1", "V2")):
         if index:
             time.sleep(ATTEMPT_DELAY_SECONDS)
         try:
@@ -1095,34 +1255,47 @@ def login_with_grant(session: Any, uid: str, grant: dict[str, Any], region: str,
 
 
 def _login_all_variants(session: Any, uid: str, password: str, region: str,
-                        cookie: Optional[str],
-                        gop_grant_data: Optional[dict[str, Any]] = None
+                        cookie: Optional[str] = None,
+                        gop_grant_data: Optional[dict[str, Any]] = None,
+                        legacy_grant_data: Optional[dict[str, Any]] = None,
+                        prefix_diags: Optional[list[str]] = None,
+                        already_registered: bool = False
                         ) -> dict[str, Any]:
-    """Cross-matrix: V2(gop) → V1(gop) → V1(form) → V3(form) → V3(gop).
+    """Variant order V1 -> V3 -> V2 (V2/OB55 503'd three times live).
 
-    Live evidence (2026-12-19, Vercel): V2 503, V1/V3 HTTP 404 with body
-    JSON fragment {"type":"access_found","access_code":"access_token"} —
-    the MajorLogin backend may be rejecting the grant token type, so each
-    OB56 variant is tried with BOTH grant tokens.  Grant step outcomes
-    (HTTP status, byte count, has_token) are included in the error chain.
+    Fresh guests arrive here already MajorRegistered + newbie-chosen via
+    the auto_gen.py sequence, with the legacy grant preseeded:
+    V1(legacy) -> V1(GOP) -> V1(form) -> V3(form) -> V3(GOP) -> V2(GOP).
+    Existing accounts: V1(GOP) -> V1(form) -> V3(form) -> V3(GOP) ->
+    V2(GOP); on MajorLogin account_not_found specifically, run
+    legacy grant -> MajorRegister -> ChooseNewbieChoice once, then
+    retry the same variant (the Garena account may exist while the
+    game-DB account does not yet).
     """
-    errors: list[str] = []
-    grants: dict[str, Optional[dict[str, Any]]] = {"GOP v2": gop_grant_data, "form": None}
+    errors: list[str] = list(prefix_diags or [])
+    grants: dict[str, Optional[dict[str, Any]]] = {
+        "GOP v2": gop_grant_data, "form": None, "legacy": legacy_grant_data,
+    }
     grant_tried: set[str] = set()
-    if gop_grant_data is not None:
-        grant_tried.add("GOP v2")
-        if gop_grant_data.get("_diag"):
-            errors.append(str(gop_grant_data["_diag"]))
+    for kind, data in (("legacy", legacy_grant_data), ("GOP v2", gop_grant_data)):
+        if data is not None:
+            grant_tried.add(kind)
+            # Fresh flow already put grant/register/newbie lines in
+            # prefix_diags; only add preseeded grant lines when no prefix.
+            if not prefix_diags and data.get("_diag"):
+                errors.append(str(data["_diag"]))
 
     def ensure_grant(kind: str) -> Optional[dict[str, Any]]:
         if kind in grant_tried:
             return grants[kind]
         grant_tried.add(kind)
         try:
-            grants[kind] = (
-                gop_grant(session, uid, password, cookie) if kind == "GOP v2"
-                else form_grant(session, uid, password, cookie)
-            )
+            if kind == "GOP v2":
+                grants[kind] = gop_grant(session, uid, password, cookie)
+            elif kind == "legacy":
+                grants[kind] = legacy_grant(session, uid, password, cookie)
+            else:
+                grants[kind] = form_grant(session, uid, password, cookie)
             if grants[kind] and grants[kind].get("_diag"):
                 errors.append(str(grants[kind]["_diag"]))
         except (AntiBotError, RateLimitError):
@@ -1132,42 +1305,57 @@ def _login_all_variants(session: Any, uid: str, password: str, region: str,
             grants[kind] = None
         return grants[kind]
 
-    registered = False
+    registration_done = already_registered
 
-    def ensure_registered(grant: dict[str, Any]) -> None:
-        # Reference flow registers before minimal login; result ignored,
-        # only MajorLogin decides.  Once per login attempt chain.
-        nonlocal registered
-        if registered:
+    def ensure_game_registration() -> None:
+        nonlocal registration_done
+        if registration_done:
             return
-        registered = True
-        try:
-            major_register_v3(
-                session, str(grant["open_id"]), str(grant["access_token"]), cookie)
-        except (AntiBotError, RateLimitError):
-            raise
-        except ProtocolError:
-            pass
+        registration_done = True
+        grant = ensure_grant("legacy")
+        if grant is not None:
+            register_game_account(session, grant, cookie, errors)
 
-    plan = (
-        ("V2", "GOP v2"), ("V1", "GOP v2"), ("V1", "form"),
-        ("V3", "form"), ("V3", "GOP v2"),
-    )
+    if legacy_grant_data is not None:
+        plan = (
+            ("V1", "legacy"), ("V1", "GOP v2"), ("V1", "form"),
+            ("V3", "form"), ("V3", "GOP v2"), ("V2", "GOP v2"),
+        )
+    else:
+        plan = (
+            ("V1", "GOP v2"), ("V1", "form"), ("V3", "form"),
+            ("V3", "GOP v2"), ("V2", "GOP v2"),
+        )
+
+    def attempt(variant: str, kind: str, grant: dict[str, Any]) -> dict[str, Any]:
+        return _major_login_with_503_retry(
+            session, uid, str(grant["open_id"]),
+            str(grant["access_token"]), region, variant, cookie, kind,
+        )
+
     for index, (variant, kind) in enumerate(plan):
         grant = ensure_grant(kind)
         if grant is None:
             continue
-        if kind == "form":
-            ensure_registered(grant)
         if index:
             time.sleep(ATTEMPT_DELAY_SECONDS)
         try:
-            return _major_login_with_503_retry(
-                session, uid, str(grant["open_id"]),
-                str(grant["access_token"]), region, variant, cookie, kind,
-            )
+            return attempt(variant, kind, grant)
         except (AntiBotError, RateLimitError):
             raise
+        except AccountNotFoundError as exc:
+            errors.append(str(exc))
+            if registration_done:
+                continue
+            # Game account missing: register + newbie once, retry same variant.
+            ensure_game_registration()
+            time.sleep(ATTEMPT_DELAY_SECONDS)
+            try:
+                return attempt(variant, kind, grant)
+            except (AntiBotError, RateLimitError):
+                raise
+            except ProtocolError as retry_exc:
+                errors.append(str(retry_exc))
         except ProtocolError as exc:
             errors.append(str(exc))
     raise ProtocolError("JWT login সব variant-এ ব্যর্থ: " + " | ".join(errors))
@@ -1181,40 +1369,36 @@ def login_existing(session: Any, uid: str, password: str, region: str,
 
 
 def create_guest_account(session: Any, region: str) -> dict[str, Any]:
-    """Datadome → register → grant → MajorRegister → MajorLogin."""
+    """auto_gen.py fresh sequence, live-proven 2026-12-08:
+
+    Datadome -> guest register -> legacy grant -> MajorRegister ->
+    ChooseNewbieChoice -> MajorLogin variants.  Note auto_gen.py does
+    not pass the requested region into register/grant/MajorRegister/
+    newbie (region only enters GetLoginData and, in our V1/V2
+    fingerprint, MajorLogin field 26); the account's real region is
+    whatever Garena assigns and is reported from the JWT.
+    """
     region = normalise_region(region)
     cookie = fetch_datadome_cookie(session)
-    password = "FF" + secrets.token_hex(6).upper()
+    password = "FF" + secrets.token_hex(10).upper()
     uid, register_diag = register_guest(session, password, cookie)
-    grant = gop_grant(session, uid, password, cookie)
+    diags: list[str] = [register_diag]
 
-    account_id = None
-    last_error: Optional[Exception] = None
-    for attempt in range(3):
-        if attempt:
-            time.sleep(ATTEMPT_DELAY_SECONDS)
-        try:
-            account_id = major_register(
-                session, str(grant["open_id"]), str(grant["access_token"]), cookie
-            )
-            if account_id:
-                break
-        except (AntiBotError, RateLimitError):
-            raise
-        except Exception as exc:
-            last_error = exc
-    if not account_id and last_error is not None:
-        # Some already-created guests can still MajorLogin; let login decide.
-        pass
+    grant = legacy_grant(session, uid, password, cookie)
+    if grant.get("_diag"):
+        diags.append(str(grant["_diag"]))
+
+    account_id = register_game_account(session, grant, cookie, diags)
 
     try:
         login = _login_all_variants(
-            session, uid, password, region, cookie, gop_grant_data=grant
+            session, uid, password, region, cookie,
+            legacy_grant_data=grant,
+            prefix_diags=diags,
+            already_registered=account_id is not None,
         )
-    except (AntiBotError, RateLimitError):
-        raise
-    except ProtocolError as exc:
-        raise ProtocolError(f"{register_diag} | {exc}") from exc
+    except (AntiBotError, RateLimitError) as exc:
+        raise type(exc)(f"{' | '.join(diags)} | {exc}") from exc
     return {
         "uid": uid,
         "password": password,
@@ -1223,6 +1407,7 @@ def create_guest_account(session: Any, region: str) -> dict[str, Any]:
         "jwt_token": login["token"],
         "exp": login["exp"],
         "variant": login["variant"],
+        "grant": login.get("grant"),
     }
 
 
