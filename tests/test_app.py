@@ -150,7 +150,7 @@ def test_parse_majorlogin_and_profile():
     }
 
 
-def test_login_variant_order_v2_first(monkeypatch):
+def test_login_variant_order_v1_first(monkeypatch):
     session = FakeSession({
         "MajorLogin": FakeResponse(200, majorlogin_response()),
     })
@@ -159,9 +159,10 @@ def test_login_variant_order_v2_first(monkeypatch):
         "open_id": "OPENID", "access_token": "TOKEN",
     })
     login = api.login_existing(session, "8543292972", "secret", "BD")
-    assert login["variant"] == "V2"
-    assert session.calls[0]["headers"]["ReleaseVersion"] == "OB55"
+    assert login["variant"] == "V1"
+    assert session.calls[0]["headers"]["ReleaseVersion"] == "OB56"
     assert session.calls[0]["headers"]["Cookie"] == "datadome=cookie123"
+
 
 
 def test_antibot_stops_login():
@@ -184,25 +185,39 @@ def test_create_guest_full_flow_with_mocked_session(monkeypatch):
         "guest:register": FakeResponse(
             200, json_data={"code": 0, "data": {"uid": 8543292972}}
         ),
-        "guest/token:grant": FakeResponse(
-            200, json_data={"code": 0, "data": {
-                "open_id": "OPENID", "access_token": "TOKEN",
-            }}
+        "100067.connect.garena.com/oauth/guest/token/grant": FakeResponse(
+            200, json_data={"open_id": "OPENID", "access_token": "TOKEN"}
         ),
         "MajorRegister": FakeResponse(200, b"\x00" * 64 + api.enc_msg({3: 123456})),
+        "ChooseNewbieChoice": FakeResponse(200, b"ok"),
         "MajorLogin": FakeResponse(200, majorlogin_response()),
     })
     guest = api.create_guest_account(session, "BD")
     assert guest["uid"] == "8543292972"
     assert guest["password"].startswith("FF")
     assert guest["region"] == "BD"
+    assert guest["variant"] == "V1"
+    assert guest["grant"] == "legacy"
     urls = [call["url"] for call in session.calls]
-    assert "guest:register" in urls[1]
-    assert "MajorRegister" in urls[3]
-    assert "MajorLogin" in urls[4]
+    markers = [
+        "api-sdk.datadome.co", "guest:register",
+        "100067.connect.garena.com/oauth/guest/token/grant",
+        "MajorRegister", "ChooseNewbieChoice", "MajorLogin",
+    ]
+    assert len(urls) == len(markers)
+    for url, marker in zip(urls, markers):
+        assert marker in url
+    # MajorRegister nickname follows auto_gen.py (superscript digits + MasteR)
+    reg_fields = api.dec_msg(api.aes_decrypt(session.calls[3]["data"], "V2"))
+    assert reg_fields[1][1].decode().endswith("MasteR")
+    # ChooseNewbieChoice payload is exactly {1: account_id, 2: 1, 3: 3}
+    newbie_fields = api.dec_msg(api.aes_decrypt(session.calls[4]["data"], "V2"))
+    assert newbie_fields[1][1] == 123456
+    assert newbie_fields[2][1] == 1
+    assert newbie_fields[3][1] == 3
+    assert session.calls[4]["headers"]["ReleaseVersion"] == "OB55"
 
 
-# ------------------------- Flask endpoints -------------------------
 
 def test_root_and_validation(client):
     response = client.get("/")
@@ -347,9 +362,10 @@ def test_503_retry_then_success_same_variant(monkeypatch):
         session, "8543292972",
         {"open_id": "OPENID", "access_token": "TOKEN"}, "BD",
     )
-    assert login["variant"] == "V2"
+    assert login["variant"] == "V1"
     assert len(session.calls) == 2
     assert api.RETRY_503_DELAY_SECONDS in sleeps
+
 
 
 def test_503_twice_moves_to_next_variant():
@@ -364,8 +380,9 @@ def test_503_twice_moves_to_next_variant():
         session, "8543292972",
         {"open_id": "OPENID", "access_token": "TOKEN"}, "BD",
     )
-    assert login["variant"] == "V1"
+    assert login["variant"] == "V2"
     assert len(session.calls) == 3
+
 
 
 def test_404_body_preview_in_error():
@@ -406,12 +423,9 @@ def test_cross_matrix_v1_form_after_gop_variants_fail(monkeypatch):
             200, json_data={"code": 0, "data": {
                 "open_id": "OID1", "access_token": "AT1",
             }}),
-        "oauth/guest/token/grant": FakeResponse(
+        "ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant": FakeResponse(
             200, json_data={"open_id": "OID3", "access_token": "AT3"}),
-        "MajorRegister": FakeResponse(200, b"\x00" * 64 + api.enc_msg({3: 777})),
         "MajorLogin": [
-            FakeResponse(503, b"lb down"),          # V2(gop)
-            FakeResponse(503, b"lb down"),          # V2 503 retry
             FakeResponse(404, b"not here"),         # V1(gop)
             FakeResponse(200, majorlogin_response()),  # V1(form)
         ],
@@ -421,19 +435,16 @@ def test_cross_matrix_v1_form_after_gop_variants_fail(monkeypatch):
     assert login["grant"] == "form"
     urls = [call["url"] for call in session.calls]
     assert urls[0].endswith("/api/v2/oauth/guest/token:grant")
-    assert urls[1].endswith("/MajorLogin")   # V2(gop)
-    assert urls[2].endswith("/MajorLogin")   # V2 503 retry
-    assert urls[3].endswith("/MajorLogin")   # V1(gop)
-    assert urls[4] == "https://ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant"
-    assert urls[5].endswith("/MajorRegister")
-    assert urls[6].endswith("/MajorLogin")   # V1(form)
-    form_call = session.calls[4]
+    assert urls[1].endswith("/MajorLogin")   # V1(gop)
+    assert urls[2] == "https://ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant"
+    assert urls[3].endswith("/MajorLogin")   # V1(form)
+    form_call = session.calls[2]
     assert form_call["headers"]["Content-Type"] == "application/x-www-form-urlencoded"
     assert form_call["headers"]["X-Forwarded-For"] == "103.109.214.211"
     assert form_call["data"].startswith(
         "uid=8543292972&password=secret&response_type=token&client_type=2")
     assert form_call["data"].endswith("&client_id=100067")
-    v1_form_login = session.calls[6]
+    v1_form_login = session.calls[3]
     assert v1_form_login["headers"]["Ob_VeR"] == "OB56"
     assert v1_form_login["headers"]["Host"] == "loginbp.ppmainecoonghj.com"
     plain = api.aes_decrypt(v1_form_login["data"], "V1")
@@ -442,34 +453,32 @@ def test_cross_matrix_v1_form_after_gop_variants_fail(monkeypatch):
     assert fields[29][1] == b"AT3"
 
 
-def test_cross_matrix_reaches_v3_gop_last(monkeypatch):
+
+def test_cross_matrix_reaches_v2_gop_last(monkeypatch):
     monkeypatch.setattr(api, "fetch_datadome_cookie", lambda s: None)
     session = FakeSession({
         "guest/token:grant": FakeResponse(
             200, json_data={"code": 0, "data": {
                 "open_id": "OID1", "access_token": "AT1",
             }}),
-        "oauth/guest/token/grant": FakeResponse(
+        "ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant": FakeResponse(
             200, json_data={"open_id": "OID3", "access_token": "AT3"}),
-        "MajorRegister": FakeResponse(200, b"\x00" * 64 + api.enc_msg({3: 777})),
         "MajorLogin": [
-            FakeResponse(503, b"lb down"),   # V2(gop)
-            FakeResponse(503, b"lb down"),   # V2 retry
             FakeResponse(404, b"no"),        # V1(gop)
             FakeResponse(404, b"no"),        # V1(form)
             FakeResponse(404, b"no"),        # V3(form)
-            FakeResponse(200, majorlogin_response()),  # V3(gop)
+            FakeResponse(404, b"no"),        # V3(gop)
+            FakeResponse(503, b"lb down"),   # V2(gop)
+            FakeResponse(200, majorlogin_response()),  # V2 retry
         ],
     })
     login = api.login_existing(session, "8543292972", "secret", "BD")
-    assert login["variant"] == "V3"
+    assert login["variant"] == "V2"
     assert login["grant"] == "GOP v2"
     login_calls = [c for c in session.calls if c["url"].endswith("/MajorLogin")]
     assert len(login_calls) == 6
-    plain = api.aes_decrypt(login_calls[-1]["data"], "V3")
-    fields = api.dec_msg(plain)
-    assert set(fields) == {7, 22, 23, 29, 57, 83, 93, 99}
-    assert fields[22][1] == b"OID1"
+    assert login_calls[-1]["headers"]["ReleaseVersion"] == "OB55"
+
 
 
 def test_grant_without_token_error_has_diag_and_masked_preview():
@@ -542,3 +551,84 @@ def test_error_chain_includes_grant_diag_lines(monkeypatch):
     assert "secret" not in message
     assert "AT1" not in message
     assert "AT3" not in message
+
+
+# ------------------------- fix round 3: fresh sequence -------------------------
+
+ACCOUNT_NOT_FOUND_BODY = (
+    b"\x0f\x3d\x6b\x3c" * 8
+    + b'{"type":"account_not_found","msg":"account not found","server_time":1797681700}'
+    + b"\x00" * 40
+)
+
+
+def test_existing_account_not_found_registers_then_retries(monkeypatch):
+    monkeypatch.setattr(api, "fetch_datadome_cookie", lambda s: None)
+    session = FakeSession({
+        "guest/token:grant": FakeResponse(
+            200, json_data={"code": 0, "data": {
+                "open_id": "OID1", "access_token": "AT1",
+            }}),
+        "100067.connect.garena.com/oauth/guest/token/grant": FakeResponse(
+            200, json_data={"open_id": "OIDL", "access_token": "ATL"}),
+        "MajorRegister": FakeResponse(200, b"\x00" * 64 + api.enc_msg({3: 777})),
+        "ChooseNewbieChoice": FakeResponse(200, b"ok"),
+        "MajorLogin": [
+            FakeResponse(404, ACCOUNT_NOT_FOUND_BODY),  # V1(gop) before register
+            FakeResponse(200, majorlogin_response()),    # V1(gop) retry
+        ],
+    })
+    login = api.login_existing(session, "8543292972", "secret", "BD")
+    assert login["variant"] == "V1"
+    urls = [call["url"] for call in session.calls]
+    assert urls[0].endswith("/api/v2/oauth/guest/token:grant")
+    assert urls[1].endswith("/MajorLogin")
+    assert "100067.connect.garena.com/oauth/guest/token/grant" in urls[2]
+    assert urls[3].endswith("/MajorRegister")
+    assert urls[4].endswith("/ChooseNewbieChoice")
+    assert urls[5].endswith("/MajorLogin")
+    newbie_fields = api.dec_msg(api.aes_decrypt(session.calls[4]["data"], "V2"))
+    assert newbie_fields[1][1] == 777
+    assert newbie_fields[3][1] == 3
+
+
+def test_fresh_flow_error_chain_has_register_and_newbie_diags():
+    session = FakeSession({
+        "api-sdk.datadome.co": FakeResponse(
+            200, json_data={"status": 200, "cookie": "datadome=abc; Path=/"}
+        ),
+        "guest:register": FakeResponse(
+            200, json_data={"code": 0, "data": {"uid": 8543292972}}
+        ),
+        "100067.connect.garena.com/oauth/guest/token/grant": FakeResponse(
+            200, json_data={"open_id": "OIDL", "access_token": "ATL"}),
+        "guest/token:grant": FakeResponse(
+            200, json_data={"code": 0, "data": {
+                "open_id": "OID1", "access_token": "AT1",
+            }}),
+        "ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant": FakeResponse(
+            200, json_data={"open_id": "OID3", "access_token": "AT3"}),
+        "MajorRegister": FakeResponse(200, b"\x00" * 64 + api.enc_msg({3: 123456})),
+        "ChooseNewbieChoice": FakeResponse(200, b"newbie-ok"),
+        "MajorLogin": FakeResponse(404, ACCOUNT_NOT_FOUND_BODY),
+    })
+    with pytest.raises(api.ProtocolError) as excinfo:
+        api.create_guest_account(session, "BD")
+    message = str(excinfo.value)
+    assert "Guest register HTTP 200" in message
+    assert "legacy grant HTTP 200" in message
+    assert "has_token=yes" in message
+    assert "MajorRegister HTTP 200" in message
+    assert "has_account_id=yes" in message
+    assert "ChooseNewbieChoice HTTP 200" in message
+    assert "account_not_found" in message
+    assert "variant V1" in message
+    assert "grant legacy" in message
+    for secret in ("ATL", "AT1", "AT3", "OIDL", "OID1", "OID3"):
+        assert secret not in message
+    urls = [call["url"] for call in session.calls]
+    assert urls[1].endswith("guest:register")
+    assert "100067.connect.garena.com/oauth/guest/token/grant" in urls[2]
+    assert urls[3].endswith("/MajorRegister")
+    assert urls[4].endswith("/ChooseNewbieChoice")
+    assert urls[5].endswith("/MajorLogin")
